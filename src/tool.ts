@@ -206,42 +206,234 @@ export function parsePattern(pattern: string, flags: string): ParsedPattern {
   return { pattern, flags, tokens };
 }
 
-export function testRegex(pattern: string, flags: string, testString: string): MatchInfo[] {
-  try {
-    const validFlags = 'gimsu';
-    const cleanFlags = flags.split('').filter(f => validFlags.includes(f)).join('');
-    const regex = new RegExp(pattern, cleanFlags);
-    const matches: MatchInfo[] = [];
-    let match;
-    
-    // Handle global flag for multiple matches
-    if (flags.includes('g')) {
-      while ((match = regex.exec(testString)) !== null) {
-        matches.push({
-          index: match.index,
-          match: match[0],
-          groups: match.slice(1)
-        });
-        // Prevent infinite loop on zero-width matches
-        if (match[0].length === 0) {
-          regex.lastIndex++;
+const CATASTROPHIC_INPUT_LIMIT = 20;
+
+function normalizeFlags(flags: string): string {
+  const validFlags = 'gimsu';
+  const seen = new Set<string>();
+  let clean = '';
+  for (const flag of flags) {
+    if (!validFlags.includes(flag) || seen.has(flag)) continue;
+    seen.add(flag);
+    clean += flag;
+  }
+  return clean;
+}
+
+function isAmbiguousQuantifier(quant: string): boolean {
+  if (quant === '?' || quant === '??' || quant === '*' || quant === '+' || quant === '*?' || quant === '+?') {
+    return true;
+  }
+  const ranged = /^\{(\d+),(\d*)\}\??$/.exec(quant);
+  if (!ranged) return false;
+  if (ranged[2] === '') return true;
+  return Number(ranged[2]) > Number(ranged[1]);
+}
+
+function isUnboundedQuantifier(quant: string): boolean {
+  if (quant === '*' || quant === '+' || quant === '*?' || quant === '+?') return true;
+  const ranged = /^\{(\d+),(\d*)\}\??$/.exec(quant);
+  return !!ranged && ranged[2] === '';
+}
+
+function minRepeat(quant: string): number {
+  if (quant.startsWith('*') || quant.startsWith('?')) return 0;
+  if (quant.startsWith('+')) return 1;
+  const exact = /^\{(\d+)/.exec(quant);
+  return exact ? Number(exact[1]) : 0;
+}
+
+function readQuantifier(pattern: string, index: number): { quant: string; end: number } | null {
+  if (index >= pattern.length) return null;
+  const char = pattern[index];
+  if (char === '*' || char === '+' || char === '?') {
+    let end = index + 1;
+    if (pattern[end] === '?') end++;
+    return { quant: pattern.slice(index, end), end };
+  }
+  if (char !== '{') return null;
+  let end = index + 1;
+  while (end < pattern.length && /[\d,]/.test(pattern[end])) end++;
+  if (pattern[end] !== '}') return null;
+  end++;
+  if (pattern[end] === '?') end++;
+  const quant = pattern.slice(index, end);
+  if (!/^\{(\d+)(,(\d+)?)?\}\??$/.test(quant)) return null;
+  return { quant, end };
+}
+
+interface NestingFrame {
+  hasAmbiguous: boolean;
+  hasRequiredLiteral: boolean;
+  hasAlternation: boolean;
+}
+
+function noteAtom(frame: NestingFrame, quant: string | null, countsAsLiteral: boolean): void {
+  if (!quant) {
+    if (countsAsLiteral) frame.hasRequiredLiteral = true;
+    return;
+  }
+  if (isAmbiguousQuantifier(quant)) {
+    frame.hasAmbiguous = true;
+    return;
+  }
+  if (countsAsLiteral && minRepeat(quant) >= 1) frame.hasRequiredLiteral = true;
+}
+
+function hasCatastrophicNesting(pattern: string): boolean {
+  const stack: NestingFrame[] = [{
+    hasAmbiguous: false,
+    hasRequiredLiteral: false,
+    hasAlternation: false
+  }];
+  let i = 0;
+
+  while (i < pattern.length) {
+    const start = i;
+    const char = pattern[i];
+    const frame = stack[stack.length - 1];
+
+    if (char === '\\') {
+      if (i + 1 >= pattern.length) {
+        i++;
+        continue;
+      }
+      let next = i + 2;
+      if (pattern[i + 1] === 'u' && pattern[i + 2] === '{') {
+        next = i + 3;
+        while (next < pattern.length && pattern[next] !== '}') next++;
+        if (next < pattern.length) next++;
+      } else if (pattern[i + 1] === 'c' && i + 2 < pattern.length) {
+        next = i + 3;
+      } else if (pattern[i + 1] === 'x' && /^[0-9a-fA-F]{2}/.test(pattern.slice(i + 2, i + 4))) {
+        next = i + 4;
+      }
+      const quant = readQuantifier(pattern, next);
+      noteAtom(frame, quant?.quant ?? null, true);
+      i = quant ? quant.end : next;
+    } else if (char === '[') {
+      let j = i + 1;
+      if (pattern[j] === '^') j++;
+      let escaped = false;
+      while (j < pattern.length) {
+        if (pattern[j] === '\\' && !escaped) {
+          escaped = true;
+          j++;
+          continue;
+        }
+        if (pattern[j] === ']' && !escaped) {
+          j++;
+          break;
+        }
+        escaped = false;
+        j++;
+      }
+      const quant = readQuantifier(pattern, j);
+      noteAtom(frame, quant?.quant ?? null, true);
+      i = quant ? quant.end : j;
+    } else if (char === '(') {
+      let j = i + 1;
+      if (pattern[j] === '?') {
+        j++;
+        if (pattern[j] === ':') j++;
+        else if (pattern[j] === '=' || pattern[j] === '!') j++;
+        else if (pattern[j] === '<' && (pattern[j + 1] === '=' || pattern[j + 1] === '!')) j += 2;
+        else if (pattern[j] === '<') {
+          while (j < pattern.length && pattern[j] !== '>') j++;
+          if (j < pattern.length) j++;
         }
       }
-    } else {
-      match = regex.exec(testString);
-      if (match) {
-        matches.push({
-          index: match.index,
-          match: match[0],
-          groups: match.slice(1)
-        });
+      stack.push({ hasAmbiguous: false, hasRequiredLiteral: false, hasAlternation: false });
+      i = j;
+    } else if (char === ')' && stack.length > 1) {
+      const inner = stack.pop()!;
+      const parent = stack[stack.length - 1];
+      const quant = readQuantifier(pattern, i + 1);
+      const token = quant?.quant ?? null;
+      if (token && isUnboundedQuantifier(token)) {
+        const risky = inner.hasAlternation || (inner.hasAmbiguous && !inner.hasRequiredLiteral);
+        if (risky) return true;
+        parent.hasAmbiguous = true;
+      } else if (!token) {
+        parent.hasAmbiguous = parent.hasAmbiguous || inner.hasAmbiguous;
+        parent.hasRequiredLiteral = parent.hasRequiredLiteral || inner.hasRequiredLiteral;
+        parent.hasAlternation = parent.hasAlternation || inner.hasAlternation;
+      } else {
+        if (isAmbiguousQuantifier(token)) parent.hasAmbiguous = true;
+        if (minRepeat(token) >= 1 && inner.hasRequiredLiteral) parent.hasRequiredLiteral = true;
       }
+      i = quant ? quant.end : i + 1;
+    } else if (char === '|') {
+      frame.hasAlternation = true;
+      i++;
+    } else if (char === '.') {
+      const quant = readQuantifier(pattern, i + 1);
+      noteAtom(frame, quant?.quant ?? null, false);
+      i = quant ? quant.end : i + 1;
+    } else if (char === '*' || char === '+' || char === '?' || char === '{' || char === '^' || char === '$') {
+      const quant = readQuantifier(pattern, i);
+      i = quant ? quant.end : i + 1;
+    } else {
+      const quant = readQuantifier(pattern, i + 1);
+      noteAtom(frame, quant?.quant ?? null, true);
+      i = quant ? quant.end : i + 1;
     }
-    
-    return matches;
+
+    if (i <= start) i = start + 1;
+  }
+
+  return false;
+}
+
+function isCatastrophicPattern(pattern: string): boolean {
+  try {
+    return hasCatastrophicNesting(pattern);
+  } catch {
+    return false;
+  }
+}
+
+export function testRegex(pattern: string, flags: string, testString: string): MatchInfo[] {
+  const cleanFlags = normalizeFlags(flags);
+  let regex: RegExp;
+  try {
+    regex = new RegExp(pattern, cleanFlags);
   } catch (e) {
     throw new Error(`Invalid regex: ${e instanceof Error ? e.message : String(e)}`);
   }
+
+  if (testString.length > CATASTROPHIC_INPUT_LIMIT && isCatastrophicPattern(pattern)) {
+    throw new Error(
+      `Refused: nested unbounded quantifiers can catastrophically backtrack on inputs longer than ${CATASTROPHIC_INPUT_LIMIT} characters`
+    );
+  }
+
+  const matches: MatchInfo[] = [];
+  let match: RegExpExecArray | null;
+
+  if (cleanFlags.includes('g')) {
+    while ((match = regex.exec(testString)) !== null) {
+      matches.push({
+        index: match.index,
+        match: match[0],
+        groups: match.slice(1)
+      });
+      if (match[0].length === 0) {
+        regex.lastIndex++;
+      }
+    }
+  } else {
+    match = regex.exec(testString);
+    if (match) {
+      matches.push({
+        index: match.index,
+        match: match[0],
+        groups: match.slice(1)
+      });
+    }
+  }
+
+  return matches;
 }
 
 function formatOutput(parsed: ParsedPattern, matches: MatchInfo[], testString: string): string {
@@ -356,7 +548,7 @@ export function processInput(input: string): ToolResult {
         warnings.push(`Unknown flag: ${f}`);
       }
     }
-    const cleanFlags = flags.split('').filter(f => validFlags.includes(f)).join('');
+    const cleanFlags = normalizeFlags(flags);
     
     if (!pattern) {
       return {
